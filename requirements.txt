@@ -1,3 +1,3 @@
-ms_identity_python[django] @ https://github.com/azure-samples/ms-identity-python/archive/refs/heads/0.9.zip
+ms_identity_python[django] @ https://github.com/azure-samples/ms-identity-python/archive/62654d85b707ab3acfa73d05b9b7b95a840b4917.zip
 python-dotenv<0.22
 requests>=2,<3
