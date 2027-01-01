@@ -1,4 +1,4 @@
-"""Discover and apply narrowly scoped updates to the Django identity helper."""
+"""Discover verified identity-helper updates and replay bounded candidate edits."""
 
 import argparse
 import ast
@@ -20,6 +20,9 @@ PREFIX = "ms_identity_python[django] @ https://github.com/" + SOURCE.lower() + "
 SHA = r"[0-9a-f]{40}"
 MINOR = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
 VERSION = MINOR + r"\.(?:0|[1-9][0-9]*)"
+PRODUCTION = r"(?:mysite/[a-z_]+\.py|templates/[\w/-]+\.html)"
+# Added after discovery; everything else in a plan must be reproducible.
+ANNOTATIONS = ("audit", "proposal")
 
 
 class Blocked(ValueError):
@@ -73,23 +76,24 @@ def source_metadata(commit):
     require(re.fullmatch(SHA, commit), "expected an immutable source commit")
     cfg = configparser.ConfigParser(interpolation=None)
     cfg.read_string(source_file(commit, "setup.cfg"))
+    declared = re.fullmatch(r"attr: ([a-z_]+)\.__version__", cfg["metadata"]["version"].strip())
     require(re.sub(r"[-_.]+", "-", cfg["metadata"]["name"].lower()) == "ms-identity-python"
-            and cfg["metadata"]["version"].strip() == "attr: identity.__version__",
-            "distribution or version declaration changed")
+            and declared, "distribution or version declaration changed")
+    package = declared.group(1)
     require(re.search(r"(?im)^\s*django\s*(?:[<>=!~;]|$)", cfg["options.extras_require"]["django"]),
             "missing Django extra")
-    init = ast.parse(source_file(commit, "identity/__init__.py"))
+    init = ast.parse(source_file(commit, package + "/__init__.py"))
     require(any(isinstance(n, ast.ImportFrom) and n.level == 1 and n.module == "version"
                 and any(a.name == "__version__" and not a.asname for a in n.names)
                 for n in init.body), "unverified version import")
-    tree = ast.parse(source_file(commit, "identity/version.py"))
+    tree = ast.parse(source_file(commit, package + "/version.py"))
     values = [ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign)
               and any(isinstance(t, ast.Name) and t.id == "__version__" for t in n.targets)]
     require(len(values) == 1, "missing or ambiguous version declaration")
     version_key(values[0])
     runtime = cfg["options"]["python_requires"].strip()
     verify_runtime(runtime)
-    return {"version": values[0], "commit": commit, "requires_python": runtime}
+    return {"version": values[0], "commit": commit, "requires_python": runtime, "package": package}
 
 
 def verify_runtime(runtime):
@@ -126,14 +130,14 @@ def verify_ancestry(old, new):
                 "version line ancestry cannot be verified")
 
 
-def verify_snapshot(commit, branches, channel=None):
+def verify_release(branches, line):
+    commit = branches[line]
     metadata = source_metadata(commit)
     version = metadata["version"]
-    line = version.rsplit(".", 1)[0]
-    require((channel is None or channel == line) and line in branches,
+    require(version.rsplit(".", 1)[0] == line,
             "version metadata does not match the maintenance branch")
-    verify_ancestry(commit, branches[line])
-    history = api("repos/{}/commits?sha={}&path=identity/version.py&per_page=1".format(SOURCE, commit))
+    history = api("repos/{}/commits?sha={}&path={}/version.py&per_page=1".format(
+        SOURCE, commit, metadata["package"]))
     require(len(history) == 1 and history[0]["commit"]["message"].splitlines()[:1] ==
             ["Identity " + version] and re.fullmatch(SHA, history[0]["sha"]),
             "version declaration lacks a matching upstream release commit")
@@ -142,7 +146,7 @@ def verify_snapshot(commit, branches, channel=None):
     return metadata
 
 
-def overlapping_pr(repo):
+def overlapping_pr(repo, paths=(MANIFEST,)):
     for pr in api("repos/{}/pulls?state=open&per_page=100".format(repo), pages=True):
         number = pr["number"]
         require(type(number) is int and number > 0, "invalid open PR number")
@@ -151,51 +155,63 @@ def overlapping_pr(repo):
         files = api(path + "/files?per_page=100", pages=True)
         require(len(files) == details["changed_files"] and
                 pr["head"]["sha"] == details["head"]["sha"], "incomplete or changing PR file list")
-        if any(f["filename"] == MANIFEST or f.get("previous_filename") == MANIFEST for f in files):
+        if any(f["filename"] in paths or f.get("previous_filename") in paths for f in files):
             return number
     return None
 
 
-def discover(plan, text):
+def earlier_release(branches, latest, current):
+    """Return the next verified stable line below latest, always newer than current."""
+    lines = [b for b in branches
+             if version_key(current)[:2] <= version_key(b + ".0")[:2] < version_key(latest + ".0")[:2]]
+    for line in sorted(lines, key=lambda b: version_key(b + ".0"), reverse=True):
+        release = verify_release(branches, line)
+        if version_key(release["version"]) > version_key(current):
+            return release
+    raise Blocked("latest release was rejected and no earlier verified upgrade exists")
+
+
+def discover(plan, text, paths):
     ref = manifest_ref(text)
     docs, latest, branches = stable_channel()
     plan["feed"] = "https://github.com/{}/blob/{}/README.md".format(SOURCE, docs)
-    if ref.startswith("refs/heads/"):
-        channel = ref.rsplit("/", 1)[1]
-        require(channel in branches, "current version line is unavailable")
-        commit = branches[channel]
-    else:
-        commit, channel = ref, None
-    snapshot = verify_snapshot(commit, branches, channel)
-    current = plan["current"] = dict(snapshot, ref=ref)
-    target_sha = branches[latest]
-    target = plan["target"] = (snapshot if commit == target_sha and snapshot["channel"] == latest
-                               else verify_snapshot(target_sha, branches, latest))
-    verify_ancestry(commit, target_sha)
+    channel = ref.rsplit("/", 1)[1] if ref.startswith("refs/heads/") else None
+    require(channel is None or channel in branches, "current version line is unavailable")
+    commit = branches[channel] if channel else ref
+    # An installed baseline may predate today's release conventions. Only an
+    # upgrade target has to prove its complete release provenance.
+    current = plan["current"] = dict(source_metadata(commit), ref=ref)
+    target = plan["target"] = verify_release(branches, latest)
+    verify_ancestry(commit, target["commit"])
     old, new = version_key(current["version"]), version_key(target["version"])
     require(new >= old, "would downgrade the current version")
     if new == old:
         return "skip", "already at the latest stable version"
-    overlap = overlapping_pr(plan["repo"])
+    overlap = overlapping_pr(plan["repo"], paths)
     if overlap:
-        return "skip", "open PR #{} touches {}".format(overlap, MANIFEST)
+        return "skip", "open PR #{} overlaps this update".format(overlap)
+    if plan["rejected"]:
+        require(plan["rejected"] == target["version"], "rejected release is not the latest release")
+        target = plan["target"] = earlier_release(branches, latest, current["version"])
+        verify_ancestry(commit, target["commit"])
     return "update", "verified stable release"
 
 
-def base_text(base):
+def base_text(base, path=MANIFEST):
     require(re.fullmatch(SHA, base), "expected a full base SHA")
-    return command("git", "show", base + ":" + MANIFEST).decode("utf-8")
+    return command("git", "show", base + ":" + path).decode("utf-8")
 
 
-def plan_update(repo, base):
-    plan = {"repo": repo, "base": base, "current": None, "target": None, "status": "blocked"}
+def plan_update(repo, base, rejected=None, paths=(MANIFEST,)):
+    plan = {"repo": repo, "base": base, "current": None, "target": None,
+            "rejected": rejected, "status": "blocked"}
     try:
         require(re.fullmatch(r"[a-zA-Z0-9_-]+/[a-zA-Z0-9_.-]+", repo), "invalid repository")
         text = base_text(base)
         default = api("repos/" + repo)["default_branch"]
         tip = api("repos/{}/branches/{}".format(repo, quote(default, safe="")))["commit"]["sha"]
         require(tip == base, "default branch advanced or wrong base")
-        plan["status"], plan["reason"] = discover(plan, text)
+        plan["status"], plan["reason"] = discover(plan, text, paths)
     except Blocked as exc:
         plan["reason"] = str(exc)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, SyntaxError,
@@ -210,63 +226,128 @@ def candidate(plan, original):
     current, target = plan["current"], plan["target"]
     require(current["ref"] == ref and re.fullmatch(SHA, target["commit"])
             and re.fullmatch(SHA, current["commit"]) and
-            (ref == "refs/heads/" + current["channel"] or ref == current["commit"]),
+            (ref.startswith("refs/heads/") or ref == current["commit"]),
             "candidate does not match manifest")
     old, new = version_key(current["version"]), version_key(target["version"])
     require(new > old and target["commit"] != current["commit"], "invalid candidate direction")
-    for item in (current, target):
-        verify_runtime(item["requires_python"])
-        require(item["channel"] == item["version"].rsplit(".", 1)[0] and
-                re.fullmatch(re.escape("https://github.com/" + SOURCE + "/commit/") + SHA,
-                             item["release"]), "invalid release evidence")
+    verify_runtime(target["requires_python"])
+    require(target["channel"] == target["version"].rsplit(".", 1)[0] and
+            re.fullmatch(re.escape("https://github.com/" + SOURCE + "/commit/") + SHA,
+                         target["release"]), "invalid release evidence")
     return "".join(PREFIX + target["commit"] + ".zip" + line[len(PREFIX + ref + ".zip"):]
                    if line.rstrip("\r\n") == PREFIX + ref + ".zip" else line
                    for line in original.splitlines(keepends=True))
 
 
-def edit(plan, apply=False):
+def production_sources(base):
+    """Return the only files an agent may change, exactly as committed at base."""
+    rows = command("git", "ls-tree", "-r", "-z", base).decode("utf-8").split("\0")
+    found = (re.fullmatch("100644 blob " + SHA + "\t(" + PRODUCTION + ")", row) for row in rows)
+    return {match.group(1): base_text(base, match.group(1)) for match in found if match}
+
+
+def planned_paths(changes, sources):
+    require(isinstance(changes, list) and len(changes) <= 10, "changes must be a short list")
+    for item in changes:
+        require(isinstance(item, dict) and set(item) == {"path", "reason"}
+                and item["path"] in sources, "planned path is not existing production source")
+        require(isinstance(item["reason"], str) and item["reason"].strip(), "missing reason")
+    paths = [item["path"] for item in changes]
+    require(len(set(paths)) == len(paths), "duplicate planned path")
+    return set(paths)
+
+
+def project_edits(proposal, base, sources):
+    """Validate exact-substring edits and return the resulting text by path."""
+    require(isinstance(proposal, dict) and set(proposal) == {"base", "changes", "edits"}
+            and proposal["base"] == base, "edits belong to another base")
+    planned = planned_paths(proposal["changes"], sources)
+    edits = proposal["edits"]
+    require(isinstance(edits, list) and len(edits) <= 20, "edits must be a short list")
+    spans = {}
+    for item in edits:
+        require(isinstance(item, dict) and set(item) == {"path", "before", "after"}
+                and item["path"] in planned, "edit is outside the plan")
+        before, after, text = item["before"], item["after"], sources[item["path"]]
+        require(isinstance(before, str) and isinstance(after, str) and before and before != after
+                and "\r" not in after and "\0" not in after and len(before) + len(after) <= 8000,
+                "invalid or oversized edit")
+        require(text.count(before) == 1, "before must match the original source exactly once")
+        start = text.index(before)
+        spans.setdefault(item["path"], []).append((start, start + len(before), after))
+    require(set(spans) == planned, "every planned file needs an edit")
+    result = {}
+    for path, rows in spans.items():
+        rows.sort()
+        require(all(a[1] <= b[0] for a, b in zip(rows, rows[1:])), "overlapping edits")
+        text = sources[path]
+        for start, end, after in reversed(rows):
+            text = text[:start] + after + text[end:]
+        if path.endswith(".py"):
+            try:
+                ast.parse(text)
+            except SyntaxError:
+                raise Blocked("edited Python does not parse: " + path)
+        result[path] = text
+    return result
+
+
+def expected_files(plan, edits=None):
+    files = {MANIFEST: candidate(plan, base_text(plan["base"]))}
+    if edits is not None:
+        files.update(project_edits(edits, plan["base"], production_sources(plan["base"])))
+    return files
+
+
+def edit(plan, apply=False, edits=None):
     base = plan["base"]
     require(command("git", "rev-parse", "HEAD").decode().strip() == base, "checkout is not at base")
-    original = base_text(base)
-    expected = candidate(plan, original)
-    path = Path(MANIFEST)
-    require(not path.is_symlink() and path.is_file(), "unsafe manifest type")
-    status = command("git", "status", "--porcelain=v1", "-z", "--untracked-files=all")
+    files = expected_files(plan, edits)
+    status = command("git", "status", "--porcelain=v1", "-z", "--untracked-files=all").decode()
     if apply:
         require(not status, "apply requires a clean checkout")
-        # Match checkout newline conversion, but do not normalize unrelated bytes.
-        local = path.read_bytes().decode("utf-8")
-        require(local.replace("\r\n", "\n") == original.replace("\r\n", "\n"), "manifest drift")
-        path.write_bytes(candidate(plan, local).encode("utf-8"))
     else:
-        require(status == b" M requirements.txt\x00", "expected only an unstaged manifest update")
-        raw = command("git", "diff", "--raw", "--no-abbrev", base, "--", MANIFEST).split()
-        require(raw[:2] == [b":100644", b"100644"], "unexpected manifest mode")
-        local = path.read_bytes()
-        require(local in (expected.encode(), expected.replace("\r\n", "\n").replace("\n", "\r\n").encode()),
-                "manifest differs from exact stable update")
-        blob = expected.encode()
-        expected_hash = hashlib.sha1(b"blob %d\0" % len(blob) + blob).hexdigest()
-        require(command("git", "hash-object", "--path=" + MANIFEST, MANIFEST).decode().strip()
-                == expected_hash, "normalized git blob differs from exact update")
+        require(set(filter(None, status.split("\0"))) == {" M " + path for path in files},
+                "checkout changes differ from the candidate")
+    for name, expected in files.items():
+        path = Path(name)
+        require(not path.is_symlink() and path.is_file(), "unsafe file type")
+        if apply:
+            # Match checkout newline conversion, but do not normalize unrelated bytes.
+            local, original = path.read_bytes().decode("utf-8"), base_text(base, name)
+            require(local.replace("\r\n", "\n") == original.replace("\r\n", "\n"), "source drift")
+            if "\r\n" in local and "\r\n" not in original:
+                expected = expected.replace("\n", "\r\n")
+            path.write_bytes(expected.encode("utf-8"))
+        else:
+            raw = command("git", "diff", "--raw", "--no-abbrev", base, "--", name).split()
+            require(raw[:2] == [b":100644", b"100644"], "unexpected file mode")
+            blob = expected.encode("utf-8")
+            expected_hash = hashlib.sha1(b"blob %d\0" % len(blob) + blob).hexdigest()
+            require(command("git", "hash-object", "--path=" + name, name).decode().strip()
+                    == expected_hash, "file differs from the exact candidate")
 
 
-def recheck(plan):
+def recheck(plan, edits=None):
     """Verify a clean, single-parent candidate and repeat all remote discovery."""
     base = plan["base"]
-    expected = candidate(plan, base_text(base)).encode()
+    files = expected_files(plan, edits)
     require(command("git", "show", "-s", "--format=%P", "HEAD").decode().strip() == base,
             "candidate must be one commit directly on the planned base")
     require(not command("git", "status", "--porcelain=v1", "-z", "--untracked-files=all"),
             "candidate checkout is not clean")
     raw = command("git", "diff-tree", "-r", "--raw", "--no-abbrev", "--no-renames", base, "HEAD")
-    require(re.fullmatch(rb":100644 100644 [0-9a-f]{40} [0-9a-f]{40} M\trequirements\.txt\n", raw)
-            and command("git", "show", "HEAD:" + MANIFEST) == expected, "invalid candidate commit")
-    fresh = plan_update(plan["repo"], base)
+    rows = [re.fullmatch(":100644 100644 " + SHA + " " + SHA + " M\t(.+)", row)
+            for row in raw.decode("utf-8").splitlines()]
+    require(all(rows) and sorted(row.group(1) for row in rows) == sorted(files)
+            and all(command("git", "show", "HEAD:" + path) == text.encode("utf-8")
+                    for path, text in files.items()), "invalid candidate commit")
+    fresh = plan_update(plan["repo"], base, plan["rejected"], tuple(files))
     if fresh["status"] == "skip" and fresh["reason"].startswith("open PR #"):
         print(fresh["reason"])
         return False
-    require(fresh == plan, "plan evidence, open PRs, or default branch changed; replan")
+    require(fresh == {k: v for k, v in plan.items() if k not in ANNOTATIONS},
+            "plan evidence, open PRs, or default branch changed; replan")
     return True
 
 
@@ -276,31 +357,31 @@ def action_output(key, flag):
             print("{}={}".format(key, str(flag).lower()), file=output)
 
 
+def load(path):
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     subs = parser.add_subparsers(dest="action", required=True)
-    plan = subs.add_parser("plan")
-    for arg, env in (("repo", "GITHUB_REPOSITORY"), ("base", "GITHUB_SHA")):
-        plan.add_argument("--" + arg, default=os.environ.get(env), required=not os.environ.get(env))
-    plan.add_argument("--out", "--output", required=True)
     for action in ("apply", "validate", "recheck"):
-        subs.add_parser(action).add_argument("--plan", required=True)
+        sub = subs.add_parser(action)
+        sub.add_argument("--plan", required=True)
+        sub.add_argument("--edits")
     args = parser.parse_args(argv)
-    if args.action == "plan":
-        result = plan_update(args.repo, args.base)
-        Path(args.out).write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        print("{}: {}".format(result["status"], result["reason"]))
-        action_output("ready", result["status"] == "update")
-        return int(result["status"] == "blocked")
     try:
-        plan = json.loads(Path(args.plan).read_text(encoding="utf-8"))
+        plan = load(args.plan)
+        edits = load(args.edits) if args.edits else None
         if args.action == "recheck":
             require(plan["repo"] == os.environ.get("GITHUB_REPOSITORY", plan["repo"])
                     and plan["base"] == os.environ.get("GITHUB_SHA", plan["base"]),
                     "plan differs from publication context")
-            action_output("publish", recheck(plan))
+            action_output("publish", recheck(plan, edits))
         else:
-            edit(plan, apply=args.action == "apply")
+            edit(plan, apply=args.action == "apply", edits=edits)
+    except Blocked as exc:
+        print("Rejected: {}".format(exc), file=sys.stderr)
+        return 1
     except (ValueError, KeyError, TypeError, OSError, subprocess.TimeoutExpired):
         print("Rejected: invalid plan, checkout, or candidate diff", file=sys.stderr)
         return 1

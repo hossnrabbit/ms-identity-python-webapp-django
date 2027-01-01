@@ -18,6 +18,7 @@ jobs:
     env:
       DJANGO_SETTINGS_MODULE: tests.settings
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -37,6 +38,11 @@ jobs:
       - name: Run required offline scenarios
         id: tests
         run: bash ci/test-offline.sh "$RUNNER_TEMP/sample-reports"
+      - name: Compare production advisories with the exact base
+        id: audit
+        run: |
+          git fetch --quiet --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$BASE_SHA"
+          python -m tools.audit_delta compare --base "$BASE_SHA" --output "$RUNNER_TEMP/sample-reports/audit.json"
       - name: Record result for exact head
         if: always()
         env:
@@ -44,11 +50,12 @@ jobs:
           INSTALL: ${{ steps.dependencies.outcome }}
           BUILD: ${{ steps.build.outcome }}
           TESTS: ${{ steps.tests.outcome }}
+          AUDIT: ${{ steps.audit.outcome }}
         run: |
           REPORT_DIR="$RUNNER_TEMP/sample-reports"
           mkdir -p "$REPORT_DIR"
-          printf 'head=%s\npython=%s\ninstall=%s\nbuild=%s\ntests=%s\n' \
-            "$HEAD_SHA" "$PYTHON_TARGET" "$INSTALL" "$BUILD" "$TESTS" > "$REPORT_DIR/summary.txt"
+          printf 'head=%s\npython=%s\ninstall=%s\nbuild=%s\ntests=%s\naudit=%s\n' \
+            "$HEAD_SHA" "$PYTHON_TARGET" "$INSTALL" "$BUILD" "$TESTS" "$AUDIT" > "$REPORT_DIR/summary.txt"
           cat "$REPORT_DIR/summary.txt" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
