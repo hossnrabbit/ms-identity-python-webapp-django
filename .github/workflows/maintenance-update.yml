@@ -1,3 +1,4 @@
+# FORK-ONLY PROBE: tests AI repair from helper 0.8. It has no publish job.
 name: Maintenance update
 
 on:
@@ -10,7 +11,7 @@ permissions:
   pull-requests: read
 
 concurrency:
-  group: django-identity-updater
+  group: django-identity-probe
   cancel-in-progress: false
 
 defaults:
@@ -20,7 +21,7 @@ defaults:
 jobs:
   discover:
     if: >-
-      github.ref == 'refs/heads/main' &&
+      github.ref == 'refs/heads/fork-probe/ai-repair-from-0.8' &&
       (github.repository == 'Azure-Samples/ms-identity-python-webapp-django' ||
        github.repository == 'hossnrabbit/ms-identity-python-webapp-django')
     runs-on: ubuntu-24.04
@@ -40,7 +41,21 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           rc=0
-          python -m tools.audit_delta select --output "$RUNNER_TEMP/discovery.json" || rc=$?
+          cat > "$RUNNER_TEMP/probe.py" <<'EOF'
+          # Treat this branch as the default and ignore open PRs; change nothing else.
+          import os, sys
+          sys.path.insert(0, os.getcwd())
+          from tools import audit_delta, maintenance
+          api = maintenance.api
+          def probe_api(path, pages=False):
+              if path == "repos/" + os.environ["GITHUB_REPOSITORY"]:
+                  return {"default_branch": os.environ["GITHUB_REF_NAME"]}
+              return api(path, pages)
+          maintenance.api = probe_api
+          maintenance.overlapping_pr = lambda *args: None
+          sys.exit(audit_delta.main())
+          EOF
+          python "$RUNNER_TEMP/probe.py" select --output "$RUNNER_TEMP/discovery.json" || rc=$?
           { echo '```json'; jq 'del(.audit[]?.resolved)' "$RUNNER_TEMP/discovery.json"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit "$rc"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -164,60 +179,3 @@ jobs:
           name: candidate-python-${{ matrix.python }}
           path: ${{ runner.temp }}/candidate-results
           if-no-files-found: error
-
-  publish:
-    needs: [propose, repair, validate]
-    environment: maintenance-publisher
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          persist-credentials: false
-      - *plan
-      - *edits
-      - *replay
-      - name: Commit the candidate and recheck releases, base and open PRs
-        id: guard
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          git config user.name "Sample maintenance automation"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -qam "Update the Microsoft identity helper" -m 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>'
-          python3 tools/maintenance.py recheck --plan "$RUNNER_TEMP/plan.json" --edits "$RUNNER_TEMP/final-edits.json" | tee -a "$GITHUB_STEP_SUMMARY"
-          python3 tools/publisher-body.py "$RUNNER_TEMP/plan.json" > "$RUNNER_TEMP/body.md"
-      - name: Mint a token for this repository only
-        if: steps.guard.outputs.publish == 'true'
-        id: app
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc
-        with:
-          client-id: ${{ vars.MAINTENANCE_APP_CLIENT_ID }}
-          private-key: ${{ secrets.MAINTENANCE_APP_PRIVATE_KEY }}
-          owner: ${{ github.repository_owner }}
-          repositories: ms-identity-python-webapp-django
-          permission-contents: write
-          permission-pull-requests: write
-      - name: Push and open a PR only in this repository
-        if: steps.guard.outputs.publish == 'true'
-        env:
-          GH_TOKEN: ${{ steps.app.outputs.token }}
-          APP_SLUG: ${{ steps.app.outputs.app-slug }}
-          FORK_APP_SLUG: ${{ vars.FORK_MAINTENANCE_APP_SLUG }}
-        run: |
-          upstream_app=id4s-sample-maintenance-automation
-          if [ "$GITHUB_REPOSITORY_OWNER" = Azure-Samples ]; then
-            expected="$upstream_app"
-          else
-            expected="$FORK_APP_SLUG"
-            test "$expected" != "$upstream_app"
-          fi
-          if [ -z "$expected" ] || [ "$APP_SLUG" != "$expected" ]; then
-            echo "::error::Unexpected publisher App"; exit 1
-          fi
-          test "$(git ls-remote --exit-code origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
-          branch="maintenance/identity-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          gh auth setup-git
-          git push origin "HEAD:refs/heads/$branch"
-          gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" \
-            --title "Update the Microsoft identity helper" --body-file "$RUNNER_TEMP/body.md" | tee -a "$GITHUB_STEP_SUMMARY"

@@ -13,7 +13,7 @@ from pathlib import Path
 
 import os, random, string
 from dotenv import load_dotenv
-from identity.django import Auth
+from ms_identity_python.django import Auth
 load_dotenv()
 AUTH = Auth(
     os.getenv('CLIENT_ID'),
@@ -61,7 +61,7 @@ INSTALLED_APPS = [
     'django.contrib.sessions',
     'django.contrib.messages',
     'django.contrib.staticfiles',
-    "identity",  # To utilize the default templates came with the identity package
+    "ms_identity_python",  # To utilize the default templates came with the identity package
 ]
 
 MIDDLEWARE = [
