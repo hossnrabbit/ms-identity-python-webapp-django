@@ -1,0 +1,117 @@
+name: Test candidate and infer source changes
+
+on:
+  workflow_call:
+    inputs:
+      plan-digest:
+        type: string
+        required: true
+      proposal:
+        type: string
+        required: true
+      previous:
+        type: string
+        default: ''
+      previous-digest:
+        type: string
+        default: ''
+    outputs:
+      digest:
+        value: ${{ jobs.agents.outputs.digest }}
+
+defaults:
+  run:
+    shell: bash  # enables pipefail
+
+jobs:
+  # Executes the candidate, so it has no AI or publisher access.
+  diagnose:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - &plan
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: dependency-plan
+          path: ${{ runner.temp }}
+      - &previous
+        if: inputs.previous != ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: ${{ inputs.previous }}
+          path: ${{ runner.temp }}
+      - &verify
+        name: Verify inputs
+        env:
+          PLAN: ${{ inputs.plan-digest }}
+          PREVIOUS: ${{ inputs.previous }}
+          PREVIOUS_DIGEST: ${{ inputs.previous-digest }}
+        run: |
+          echo "$PLAN  $RUNNER_TEMP/plan.json" | sha256sum --check
+          if [ -n "$PREVIOUS" ]; then
+            echo "$PREVIOUS_DIGEST  $RUNNER_TEMP/$PREVIOUS.json" | sha256sum --check
+          fi
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: |
+            3.8
+            3.15
+      - name: Test the dependency-only candidate, or the previous edits
+        env:
+          PREVIOUS: ${{ inputs.previous }}
+        run: |
+          args=(--plan "$RUNNER_TEMP/plan.json")
+          if [ -n "$PREVIOUS" ]; then edits=(--edits "$RUNNER_TEMP/$PREVIOUS.json"); else edits=(); fi
+          python3 tools/maintenance.py apply "${args[@]}" "${edits[@]}"
+          python3 -m tools.diagnose "${args[@]}" --output "$RUNNER_TEMP/evidence" --python python3.8 --python python3.15
+          jq -r '"### " + (if .passed then "Candidate passed" else "Candidate failed" end), (.runs[] | "- \(.python) `\(.command)`: exit \(.exit)")' \
+            "$RUNNER_TEMP/evidence/diagnostics.json" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: evidence-${{ inputs.proposal }}
+          path: ${{ runner.temp }}/evidence
+          if-no-files-found: error
+
+  # Reads evidence as data and never executes the candidate.
+  agents:
+    needs: diagnose
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      copilot-requests: write
+    outputs:
+      digest: ${{ steps.agents.outputs.digest }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - *plan
+      - *previous
+      - *verify
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: evidence-${{ inputs.proposal }}
+          path: ${{ runner.temp }}/evidence
+      - name: AI compatibility planner, then a separate AI implementer
+        id: agents
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PREVIOUS: ${{ inputs.previous }}
+          PROPOSAL: ${{ inputs.proposal }}
+        run: |
+          args=(--plan "$RUNNER_TEMP/plan.json" --evidence "$RUNNER_TEMP/evidence" --output "$RUNNER_TEMP/$PROPOSAL.json")
+          if [ -n "$PREVIOUS" ]; then args+=(--previous "$RUNNER_TEMP/$PREVIOUS.json"); fi
+          python3 -m tools.agents repair "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
+          jq . "$RUNNER_TEMP/$PROPOSAL.json"
+          echo "digest=$(sha256sum "$RUNNER_TEMP/$PROPOSAL.json" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ${{ inputs.proposal }}
+          path: ${{ runner.temp }}/${{ inputs.proposal }}.json
+          if-no-files-found: error
